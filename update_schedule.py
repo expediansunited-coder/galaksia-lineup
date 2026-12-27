@@ -1,5 +1,4 @@
 import os
-import re
 import base64
 import json
 import time
@@ -19,7 +18,7 @@ CREDENTIALS_FILE = 'credentials.json'
 FIXTURES_SHEET_ID = '1j6ZN3N8aXnB9vKFdWeXhY-fyo8aH1JlmhWZWHwzgu-E'
 FRIENDLY_TAB = 'Friendly Fixtures'
 LEAGUECUP_TAB = 'League & Cup Fixtures'
-FX_DATE = 0; FX_HOME = 2; FX_AWAY = 3; FX_STATUS = 7
+FX_DATE = 0; FX_TIME = 1; FX_HOME = 2; FX_AWAY = 3; FX_STATUS = 7
 
 OUR_TEAMS = ('11A', '11B', '11C')
 PRAGUE_TZ = ZoneInfo('Europe/Prague')
@@ -62,58 +61,113 @@ def retry_gspread(fn, *args, **kwargs):
                 raise
             time.sleep(2 ** attempt)
 
-def match_weekdays_next_7_days(client):
-    """Return a set of cron day-of-week numbers (Sun=0..Sat=6) that have an
-    11-a-side match from tomorrow (Tue) through next Monday inclusive."""
+def parse_time(value):
+    s = (value or '').strip()
+    if not s:
+        return None
+
+    s = s.replace('.', ':')
+
+    for fmt in ('%H:%M', '%H:%M:%S', '%I:%M %p'):
+        try:
+            return datetime.strptime(s, fmt).time()
+        except ValueError:
+            continue
+
+    return None
+
+
+def match_run_crons_next_7_days(client):
+    """Return exact UTC cron lines for matches in the anchored Tuesday-Monday range.
+
+    For each match:
+    - start 2 hours before kick-off
+    - run 6 times
+    - every 30 minutes
+    """
+
     today = datetime.now(PRAGUE_TZ).date()
 
     # Anchor to the most recent Monday.
     # If today is Monday, anchor is today.
     # If GitHub delays the Monday run into Tuesday, anchor is still the previous Monday.
     anchor_monday = today - timedelta(days=today.weekday())
-    
+
     start = anchor_monday + timedelta(days=1)   # Tuesday after anchor Monday
     end = anchor_monday + timedelta(days=7)     # next Monday inclusive
 
-    dows = set()
+    cron_entries = {}
+
     ss = retry_gspread(client.open_by_key, FIXTURES_SHEET_ID)
+
     for tab in (FRIENDLY_TAB, LEAGUECUP_TAB):
         try:
             ws = retry_gspread(ss.worksheet, tab)
         except Exception:
             continue
+
         for row in retry_gspread(ws.get_all_values)[1:]:
-            if len(row) <= FX_STATUS:
+            if len(row) <= max(FX_DATE, FX_TIME, FX_HOME, FX_AWAY, FX_STATUS):
                 continue
+
             if (row[FX_STATUS] or '').strip() != 'Completed':
                 continue
+
             d = parse_date(row[FX_DATE])
             if not d or d < start or d > end:
                 continue
+
             home = (row[FX_HOME] or '').strip().upper()
             away = (row[FX_AWAY] or '').strip().upper()
-            if home in OUR_TEAMS or away in OUR_TEAMS:
-                # Python weekday: Mon=0..Sun=6  ->  cron dow: Sun=0..Sat=6
-                py = d.weekday()          # Mon=0..Sun=6
-                cron_dow = (py + 1) % 7   # Mon->1 ... Sun->0
-                dows.add(cron_dow)
-    return dows
 
-def build_cron(dows):
-    if not dows:
+            if home not in OUR_TEAMS and away not in OUR_TEAMS:
+                continue
+
+            kickoff_time = parse_time(row[FX_TIME])
+            if not kickoff_time:
+                continue
+
+            kickoff_local = datetime(
+                d.year,
+                d.month,
+                d.day,
+                kickoff_time.hour,
+                kickoff_time.minute,
+                tzinfo=PRAGUE_TZ
+            )
+
+            # 6 runs: KO-2h, KO-1h30, KO-1h, KO-30m, KO, KO+30m
+            for offset_minutes in (-120, -90, -60, -30, 0, 30):
+                run_local = kickoff_local + timedelta(minutes=offset_minutes)
+                run_utc = run_local.astimezone(ZoneInfo('UTC'))
+
+                cron = "%d %d %d %d *" % (
+                    run_utc.minute,
+                    run_utc.hour,
+                    run_utc.day,
+                    run_utc.month
+                )
+
+                cron_entries[run_utc] = cron
+
+    return [cron_entries[dt] for dt in sorted(cron_entries)]
+
+def build_crons(crons):
+    if not crons:
         # No matches -> a schedule that never fires (Feb 30 doesn't exist)
-        return "0 0 30 2 *"
-    dow_str = ','.join(str(d) for d in sorted(dows))
-    # hourly 08:00-18:00 UTC (=10:00-20:00 Prague summer), on match weekdays
-    return "0 8-18 * * %s" % dow_str
+        return ["0 0 30 2 *"]
 
-def build_workflow_yaml(cron):
+    return crons
+
+def build_workflow_yaml(crons):
+    schedule_lines = ''.join("    - cron: '%s'\n" % cron for cron in crons)
+
     return (
         "name: Lineup Poster\n"
         "\n"
         "on:\n"
         "  schedule:\n"
-        "    - cron: '%s'\n"
+        "%s"
         "  workflow_dispatch:\n"
         "\n"
         "permissions:\n"
@@ -164,7 +218,7 @@ def build_workflow_yaml(cron):
         "          git fetch origin main\n"
         "          git rebase origin/main\n"
         "          git push origin HEAD:main\n"
-        % (cron, RUN_SCRIPT, RUN_SCRIPT)
+        % (schedule_lines, RUN_SCRIPT, RUN_SCRIPT)
     )
 
 def github_get_file_sha(repo, path, token):
@@ -200,15 +254,17 @@ def main():
         return
 
     client = get_client()
-    dows = match_weekdays_next_7_days(client)
-    cron = build_cron(dows)
-    print('Match weekdays (cron dow):', sorted(dows) if dows else 'NONE')
-    print('New cron:', cron)
-
-    new_yaml = build_workflow_yaml(cron)
+    raw_crons = match_run_crons_next_7_days(client)
+    crons = build_crons(raw_crons)
+    
+    print('New crons:')
+    for cron in crons:
+        print(' -', cron)
+    
+    new_yaml = build_workflow_yaml(crons)
     sha = github_get_file_sha(GITHUB_REPO, WORKFLOW_PATH, GITHUB_TOKEN)
     github_put_file(GITHUB_REPO, WORKFLOW_PATH, GITHUB_TOKEN, new_yaml, sha,
-                    'Weekly schedule update: %s' % cron)
+                    'Weekly schedule update')
     print('main.yml updated.')
 
 
