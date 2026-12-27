@@ -66,8 +66,14 @@ def match_weekdays_next_7_days(client):
     """Return a set of cron day-of-week numbers (Sun=0..Sat=6) that have an
     11-a-side match from tomorrow (Tue) through next Monday inclusive."""
     today = datetime.now(PRAGUE_TZ).date()
-    start = today + timedelta(days=1)   # tomorrow
-    end = today + timedelta(days=7)     # next Monday
+
+    # Anchor to the most recent Monday.
+    # If today is Monday, anchor is today.
+    # If GitHub delays the Monday run into Tuesday, anchor is still the previous Monday.
+    anchor_monday = today - timedelta(days=today.weekday())
+    
+    start = anchor_monday + timedelta(days=1)   # Tuesday after anchor Monday
+    end = anchor_monday + timedelta(days=7)     # next Monday inclusive
 
     dows = set()
     ss = retry_gspread(client.open_by_key, FIXTURES_SHEET_ID)
